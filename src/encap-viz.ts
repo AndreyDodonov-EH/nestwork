@@ -15,10 +15,11 @@ const stepsByScenario = scenarios.map((scenario) => foldScenario(scenario));
 const extentsByScenario = stepsByScenario.map((steps) => maxExtents(steps.map((step) => step.state)));
 
 const phaseCopy: Record<Step["phase"], { label: string; detail: string }> = {
-  payload: { label: "Payload", detail: "Nothing has wrapped the application data yet." },
-  encapsulating: { label: "Sender", detail: "Headers are added from the inside out." },
-  "on-wire": { label: "On the wire", detail: "Read left to right: outermost header first." },
-  decapsulating: { label: "Receiver", detail: "The receiver removes the outside layer first." },
+  payload: { label: "At source", detail: "Nothing has wrapped the application data yet." },
+  encapsulating: { label: "Building packet", detail: "Headers are added from the inside out." },
+  "on-wire": { label: "In transit", detail: "Read left to right: outermost header first." },
+  transforming: { label: "Header rewrite", detail: "Selected header values change without changing containment." },
+  decapsulating: { label: "Processing packet", detail: "The current actor removes the outside layer first." },
   delivered: { label: "Delivered", detail: "The original application data is exposed again." },
 };
 
@@ -97,7 +98,13 @@ export class EncapViz extends LitElement {
     // Layers removed by this step slide out as ghosts; anchored geometry keeps
     // every surviving box perfectly still, so exits and entrances are the only motion.
     this.ghosts = [];
-    if (stepChanged && !scenarioChanged && !composerChanged && !this.reducedMotion) {
+    if (
+      stepChanged &&
+      !scenarioChanged &&
+      !composerChanged &&
+      !this.reducedMotion &&
+      this.step.op?.kind === "structural"
+    ) {
       const oldIndex = changed.get("stepIndex");
       const oldStep = typeof oldIndex === "number" ? this.steps[oldIndex] : undefined;
       if (oldStep) {
@@ -123,7 +130,7 @@ export class EncapViz extends LitElement {
       });
     }
 
-    if (this.reducedMotion || changed.has("scenarioIndex")) return;
+    if (this.reducedMotion || changed.has("scenarioIndex") || this.step.op?.kind !== "structural") return;
 
     const entering: SVGGElement[] = [];
     root.querySelectorAll<SVGGElement>("[data-geom-id]").forEach((node) => {
@@ -223,6 +230,7 @@ export class EncapViz extends LitElement {
         detail: "A generic payload for testing a custom stack",
       },
       [...layers],
+      "host-only",
     );
   }
 
@@ -287,19 +295,37 @@ export class EncapViz extends LitElement {
   }
 
   private renderLayer(current: Layer, geometry: LayerGeometry, isProtected: boolean, ghost = false) {
-    const activeId =
-      this.step.op?.op === "push"
-        ? this.step.op.layer.id
-        : this.step.op?.op === "pop"
-          ? this.step.op.layer
-          : undefined;
+    const activeIds = new Set<string>();
+    if (this.step.op?.op === "push") activeIds.add(this.step.op.layer.id);
+    if (this.step.op?.op === "pop") activeIds.add(this.step.op.layer);
+    if (this.step.op?.op === "rewrite") {
+      this.step.op.changes.forEach((change) => activeIds.add(change.layer));
+    }
     const field = current.fields[0];
+    const fieldChange =
+      field && this.step.op?.op === "rewrite"
+        ? this.step.op.changes.find(
+            (change) => change.layer === current.id && change.field === field.name,
+          )
+        : undefined;
+    const previousFieldValue = fieldChange
+      ? this.steps[this.stepIndex - 1]?.state.layers
+          .find((layer) => layer.id === current.id)
+          ?.fields.find((candidate) => candidate.name === fieldChange.field)?.value
+      : undefined;
     const fieldText = field ? `${field.name}: ${field.value}` : "";
-    const chipWidth = Math.min(geometry.headerWidth - 20, 16 + fieldText.length * 5.7);
+    const oldFieldText = fieldChange
+      ? `${fieldChange.field}: ${fieldChange.from ?? previousFieldValue ?? "?"}`
+      : "";
+    const newFieldText = fieldChange ? `→ ${fieldChange.to}` : "";
+    const longestFieldText = fieldChange
+      ? Math.max(oldFieldText.length, newFieldText.length)
+      : fieldText.length;
+    const chipWidth = Math.min(geometry.headerWidth - 20, 16 + longestFieldText * 5.7);
     const classes = [
       "layer",
       current.family,
-      !ghost && activeId === current.id ? "is-active" : "",
+      !ghost && activeIds.has(current.id) ? "is-active" : "",
       isProtected ? "is-protected" : "",
       ghost ? "ghost" : "",
     ]
@@ -337,7 +363,27 @@ export class EncapViz extends LitElement {
           `
         : null}
       <text class="osi-name" x=${geometry.x + 12} y=${geometry.y + 40}>${current.osi}</text>
-      ${field
+      ${fieldChange
+        ? svg`
+            <rect
+              class="field-chip is-rewritten"
+              x=${geometry.x + 10}
+              y=${geometry.y + geometry.height - 51}
+              width=${chipWidth}
+              height="41"
+              rx="6"
+            ></rect>
+            <text class="field-text field-old" x=${geometry.x + 18} y=${geometry.y + geometry.height - 34}>${oldFieldText}</text>
+            <line
+              class="field-strike"
+              x1=${geometry.x + 17}
+              x2=${geometry.x + 17 + Math.min(oldFieldText.length * 5.6, chipWidth - 13)}
+              y1=${geometry.y + geometry.height - 37}
+              y2=${geometry.y + geometry.height - 37}
+            ></line>
+            <text class="field-text field-new" x=${geometry.x + 18} y=${geometry.y + geometry.height - 17}>${newFieldText}</text>
+          `
+        : field
         ? svg`
             <rect
               class="field-chip"
@@ -460,26 +506,90 @@ export class EncapViz extends LitElement {
     `;
   }
 
+  private get activeNodeId(): string {
+    const currentNode = this.step.op?.node ?? this.scenario.nodes[0].id;
+    const currentIndex = this.scenario.nodes.findIndex((node) => node.id === currentNode);
+    return this.step.phase === "on-wire"
+      ? (this.scenario.nodes[currentIndex + 1]?.id ?? currentNode)
+      : currentNode;
+  }
+
+  private get journeyProgress(): number {
+    if (this.scenario.nodes.length <= 1) return 0;
+    const currentNode = this.step.op?.node ?? this.scenario.nodes[0].id;
+    const currentIndex = Math.max(0, this.scenario.nodes.findIndex((node) => node.id === currentNode));
+    const position =
+      this.step.phase === "on-wire" && currentIndex < this.scenario.nodes.length - 1
+        ? currentIndex + 0.5
+        : currentIndex;
+    return position / (this.scenario.nodes.length - 1);
+  }
+
+  private stepAtNode(nodeId: string): number {
+    const nodeIndex = this.scenario.nodes.findIndex((node) => node.id === nodeId);
+    for (let index = this.steps.length - 1; index >= 1; index -= 1) {
+      const step = this.steps[index];
+      const stepNodeIndex = this.scenario.nodes.findIndex((node) => node.id === step.op?.node);
+      if (stepNodeIndex <= nodeIndex) return index;
+    }
+    return 0;
+  }
+
   private renderRail() {
-    const senderActive = this.step.phase === "payload" || this.step.phase === "encapsulating";
-    const wireActive = this.step.phase === "on-wire";
-    const receiverActive = this.step.phase === "decapsulating" || this.step.phase === "delivered";
+    const markerLeft = 8 + this.journeyProgress * 84;
+    const outerFirst = [...this.step.state.layers].reverse();
     return html`
-      <div class="rail" aria-label="Packet journey">
-        <div class="rail-line"></div>
-        ${[
-          ["Sender", "wraps inside-out", senderActive],
-          ["Wire", "outer header first", wireActive],
-          ["Receiver", "removes outside-in", receiverActive],
-        ].map(
-          ([label, detail, active]) => html`
-            <div class="rail-node ${active ? "active" : ""}" aria-current=${active ? "step" : "false"}>
-              <span class="rail-dot"></span>
-              <strong>${label}</strong>
-              <small>${detail}</small>
-            </div>
-          `,
-        )}
+      <div class="rail-scroll">
+        <div
+          class="rail"
+          style=${`--node-count: ${this.scenario.nodes.length}; --rail-min-width: ${Math.max(700, this.scenario.nodes.length * 190)}px`}
+          aria-label="Packet journey"
+        >
+          <div class="rail-line"></div>
+          ${this.scenario.nodes.map(({ id, label, detail, role }, nodeIndex) => {
+            const active = id === this.activeNodeId;
+            const operations = this.scenario.ops.filter((op) => op.node === id);
+            const operationKinds = new Set(operations.map((op) => op.op));
+            const operationSummary = operationKinds.has("rewrite")
+              ? "rewrites fields"
+              : operationKinds.has("push")
+                ? `wraps ${operations.filter((op) => op.op === "push").length} layers`
+                : operationKinds.has("pop")
+                  ? `removes ${operations.filter((op) => op.op === "pop").length} layers`
+                  : nodeIndex === 0
+                    ? "creates payload"
+                    : nodeIndex === this.scenario.nodes.length - 1
+                      ? "receives payload"
+                      : "forwards unchanged";
+            return html`
+              <button
+                class="rail-node ${role} ${active ? "active" : ""}"
+                aria-current=${active ? "step" : "false"}
+                aria-label=${`Go to ${label}`}
+                @click=${() => this.goTo(this.stepAtNode(id))}
+              >
+                <span class="rail-dot"></span>
+                <em>${role}</em>
+                <strong>${label}</strong>
+                <small>${detail}</small>
+                <span class="actor-operation">${operationSummary}</span>
+              </button>
+            `;
+          })}
+          <div class="travel-lane" aria-hidden="true"></div>
+          <div
+            class="travel-packet"
+            style=${`left: ${markerLeft}%`}
+            data-progress=${this.journeyProgress.toFixed(2)}
+            aria-label=${`Packet position: ${phaseCopy[this.step.phase].label}`}
+          >
+            <span class="travel-caption">${phaseCopy[this.step.phase].label}</span>
+            <span class="travel-unit">
+              ${outerFirst.map((layer) => html`<i class=${layer.family} title=${layer.name}></i>`)}
+              <i class="travel-payload" title=${this.step.state.payload.label}></i>
+            </span>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -591,12 +701,17 @@ export class EncapViz extends LitElement {
 
   render() {
     const phase = phaseCopy[this.step.phase];
-    const activeLayer = this.step.op
-      ? this.step.op.op === "push"
+    const activeLayer =
+      this.step.op?.op === "push"
         ? this.step.op.layer
-        : layerById(this.scenario, this.step.op.layer)
-      : undefined;
-    const sources = activeLayer?.sources ?? [
+        : this.step.op?.op === "pop"
+          ? layerById(this.scenario, this.step.op.layer)
+          : this.step.op?.op === "rewrite"
+            ? layerById(this.scenario, this.step.op.changes[0]?.layer)
+            : undefined;
+    const isRewrite = this.step.op?.op === "rewrite";
+    const rewriteSources = this.step.op?.op === "rewrite" ? this.step.op.sources : undefined;
+    const sources = rewriteSources ?? activeLayer?.sources ?? [
       {
         label: "RFC 1122 §1.3.3",
         url: "https://www.rfc-editor.org/rfc/rfc1122.html#section-1.3.3",
@@ -606,8 +721,17 @@ export class EncapViz extends LitElement {
     return html`
       <main>
         <header class="tool-header">
-          <h1>Packet layering</h1>
-          <span>Layering only</span>
+          <div class="tool-title">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <div>
+              <h1>Nestwork</h1>
+              <span class="tool-kicker">See what the network adds</span>
+            </div>
+          </div>
+          <div class="header-meta" aria-label="Visualizer details">
+            <span><i></i> interactive model</span>
+            <span>use <kbd>←</kbd> <kbd>→</kbd> to step</span>
+          </div>
         </header>
 
         <section class="scenario-section" aria-label="Protocol stack examples">
@@ -642,7 +766,7 @@ export class EncapViz extends LitElement {
 
         ${this.scenarioIndex === scenarios.length ? this.renderComposer() : null}
 
-        <section class="workspace" aria-live="polite">
+        <section class="workspace journey-workspace" aria-live="polite">
           <div class="workspace-top">
             <div>
               <span class="phase-tag">${phase.label}</span>
@@ -652,7 +776,10 @@ export class EncapViz extends LitElement {
             <div class="step-count"><strong>${String(this.stepIndex).padStart(2, "0")}</strong><span>/ ${String(this.steps.length - 1).padStart(2, "0")}</span></div>
           </div>
 
-          ${this.renderRail()} ${this.renderPacket()} ${this.renderStack()}
+          <div class="journey-scene">
+            ${this.renderRail()} ${this.renderPacket()}
+          </div>
+          ${this.renderStack()}
 
           <div class="transport-controls">
             <button
@@ -698,11 +825,11 @@ export class EncapViz extends LitElement {
 
           <div class="explanation">
             <div class="op-symbol ${activeLayer ? `${activeLayer.family} tinted` : "rest"}" aria-hidden="true">
-              ${this.step.op?.op === "push" ? "+" : this.step.op?.op === "pop" ? "−" : "•"}
+              ${this.step.op?.op === "push" ? "+" : this.step.op?.op === "pop" ? "−" : isRewrite ? "↻" : "•"}
             </div>
             <div>
               <span class="mini-label">${this.step.label}</span>
-              <h3>${activeLayer?.name ?? phase.label}</h3>
+              <h3>${isRewrite ? "Header values change" : activeLayer?.name ?? phase.label}</h3>
               <p>${this.step.op?.narration ?? phase.detail}</p>
               <div class="source-links">
                 ${sources.map(
@@ -712,7 +839,19 @@ export class EncapViz extends LitElement {
                 )}
               </div>
             </div>
-            ${activeLayer
+            ${isRewrite
+              ? html`<div class="layer-fact">
+                  <span>Exact replacements</span>
+                  ${this.step.op?.op === "rewrite"
+                    ? this.step.op.changes.map((change) => html`
+                        <strong>
+                          ${layerById(this.scenario, change.layer)?.name ?? change.layer}
+                          ${change.field}: ${change.from ?? "previous"} → ${change.to}
+                        </strong>
+                      `)
+                    : null}
+                </div>`
+              : activeLayer
               ? html`<div class="layer-fact">
                   <span>${activeLayer.encryptsPayload ? "Encryption boundary" : activeLayer.osi}</span>
                   <strong>
@@ -736,6 +875,7 @@ export class EncapViz extends LitElement {
       --paper: #fffef9;
       --accent: #dc6f45;
       display: block;
+      min-height: 100dvh;
     }
 
     * { box-sizing: border-box; }
@@ -750,21 +890,21 @@ export class EncapViz extends LitElement {
     .tunnel      { --fam: #b25668; --fam-soft: #f1d3da; --fam-shell: #fceef1; --fam-stroke: #cf8496; }
 
     main {
-      width: min(1240px, calc(100% - 32px));
-      margin: 0 auto;
-      padding: 20px 0 34px;
+      width: 100%;
+      min-height: 100dvh;
+      padding: 16px clamp(14px, 2vw, 32px) 28px;
     }
 
     button { color: inherit; }
 
-    .tool-header { display: flex; align-items: center; justify-content: space-between; padding: 3px 2px 16px; border-bottom: 1px solid var(--line); }
+    .tool-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 51px; padding: 3px 2px 12px; border-bottom: 1px solid var(--line); }
+    .tool-title { display: flex; align-items: baseline; gap: 12px; }
     .tool-header h1 { margin: 0; font-size: 20px; letter-spacing: -.02em; }
-    .tool-header span { color: #6e7973; font-size: 10px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
-
+    .tool-kicker { color: #6e7973; font-size: 10px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
     .scenario-section { padding: 14px 0; }
     .workspace-top, .transport-controls { display: flex; align-items: center; }
     .mini-label { color: #7b867f; font-size: 10px; font-weight: 850; letter-spacing: .13em; text-transform: uppercase; }
-    .scenario-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .scenario-tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
     .scenario-tab { padding: 13px 17px; border: 1px solid var(--line); border-radius: 13px; background: rgba(255,255,255,.45); text-align: left; cursor: pointer; transition: border-color .2s, background .2s, transform .2s; }
     .scenario-tab:hover { transform: translateY(-2px); border-color: #aab6af; }
     .scenario-tab.selected { border-color: var(--ink); background: var(--ink); color: white; }
@@ -808,7 +948,7 @@ export class EncapViz extends LitElement {
     .composer-footnote b { color: #4f5d56; }
     .footnote-lock { display: inline-flex; align-items: center; gap: 4px; color: #5d6a64; }
 
-    .workspace { overflow: hidden; border: 1px solid #d8dad4; border-radius: 24px; background: var(--paper); box-shadow: 0 24px 70px rgba(40,51,45,.08); }
+    .workspace { min-height: calc(100dvh - 170px); overflow: hidden; border: 1px solid #d8dad4; border-radius: 24px; background: var(--paper); box-shadow: 0 24px 70px rgba(40,51,45,.08); }
     .workspace-top { justify-content: space-between; gap: 30px; padding: 28px 30px 24px; border-bottom: 1px solid #e4e5df; }
     .workspace-top > div:first-child { max-width: 760px; }
     .phase-tag { display: inline-flex; margin-bottom: 8px; padding: 5px 9px; border-radius: 999px; background: #e9efe9; color: #356047; font-size: 10px; font-weight: 850; letter-spacing: .08em; text-transform: uppercase; }
@@ -818,14 +958,27 @@ export class EncapViz extends LitElement {
     .step-count strong { color: var(--ink); font-family: Georgia, serif; font-size: 37px; font-weight: 400; }
     .step-count span { font-size: 12px; }
 
-    .rail { position: relative; display: grid; grid-template-columns: repeat(3, 1fr); margin: 0 30px; padding: 25px 8% 22px; }
-    .rail-line { position: absolute; top: 36px; left: 17%; right: 17%; height: 1px; background: #ccd2cd; }
-    .rail-node { position: relative; z-index: 1; display: grid; justify-items: center; gap: 3px; color: #8b948f; text-align: center; }
-    .rail-dot { width: 23px; height: 23px; margin-bottom: 3px; border: 7px solid var(--paper); border-radius: 50%; background: #b8c1bc; box-shadow: 0 0 0 1px #b8c1bc; transition: .25s; }
+    .journey-scene { padding-top: 4px; }
+    .rail-scroll { overflow-x: auto; scrollbar-color: #bdc6c0 transparent; scrollbar-width: thin; }
+    .rail { position: relative; display: grid; grid-template-columns: repeat(var(--node-count), minmax(190px, 1fr)); min-width: var(--rail-min-width); padding: 20px 8% 78px; }
+    .rail-line { position: absolute; top: 42px; left: 8%; right: 8%; height: 2px; background: #ccd2cd; }
+    .rail-node { position: relative; z-index: 2; display: grid; justify-items: center; gap: 2px; padding: 0 8px; border: 0; background: transparent; color: #8b948f; text-align: center; cursor: pointer; }
+    .rail-node::after { content: ""; position: absolute; top: 23px; bottom: -48px; width: 1px; background: transparent; transition: background .25s; }
+    .rail-node.active::after { background: linear-gradient(#e69b7e, transparent); }
+    .rail-dot { width: 25px; height: 25px; margin: 10px 0 5px; border: 7px solid var(--paper); border-radius: 50%; background: #b8c1bc; box-shadow: 0 0 0 1px #b8c1bc; transition: .25s; }
     .rail-node.active { color: var(--ink); }
     .rail-node.active .rail-dot { background: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 0 0 6px rgba(220,111,69,.13); }
-    .rail-node strong { font-size: 12px; }
-    .rail-node small { font-size: 10px; }
+    .rail-node em { color: #919b96; font-size: 8px; font-style: normal; font-weight: 850; letter-spacing: .1em; text-transform: uppercase; }
+    .rail-node strong { font-size: 13px; }
+    .rail-node small { font-size: 9px; }
+    .actor-operation { margin-top: 3px; padding: 3px 6px; border-radius: 5px; background: #edf0eb; color: #69746e; font-size: 8px; font-weight: 750; }
+    .rail-node.active .actor-operation { background: #f6dfd4; color: #9b4f33; }
+    .travel-lane { position: absolute; left: 8%; right: 8%; bottom: 34px; height: 1px; background: repeating-linear-gradient(90deg, #c8cec9 0 3px, transparent 3px 9px); }
+    .travel-packet { position: absolute; z-index: 3; bottom: 18px; display: grid; justify-items: center; gap: 3px; transform: translateX(-50%); transition: left 520ms cubic-bezier(.2,.8,.2,1); }
+    .travel-caption { padding: 2px 6px; border-radius: 5px; background: var(--ink); color: white; font-size: 7px; font-weight: 850; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+    .travel-unit { display: flex; align-items: stretch; height: 15px; overflow: hidden; border: 2px solid white; border-radius: 5px; background: white; box-shadow: 0 3px 10px rgba(35,47,41,.22), 0 0 0 1px #8f9994; }
+    .travel-unit i { display: block; width: 13px; background: var(--fam, #929a96); }
+    .travel-unit .travel-payload { width: 18px; background: #b9bfbb; }
 
     .canvas-wrap { margin: 0 18px; border: 1px solid #e1e2dc; border-radius: 17px; background: #f7f6f0; }
     .canvas-heading { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid #e1e2dc; }
@@ -846,7 +999,11 @@ export class EncapViz extends LitElement {
     .layer-name { fill: white; font-size: 13px; font-weight: 800; letter-spacing: -.01em; }
     .osi-name { fill: rgba(255,255,255,.82); font-size: 8.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
     .field-chip { fill: rgba(12,22,17,.26); }
+    .field-chip.is-rewritten { animation: rewrite-highlight 900ms ease-out both; }
     .field-text { fill: white; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.5px; }
+    .field-old { fill: rgba(255,255,255,.66); }
+    .field-new { font-weight: 800; }
+    .field-strike { stroke: #ffc1a5; stroke-width: 1.5; }
     .lock-icon rect, .lock-icon path { fill: none; stroke: white; stroke-width: 1.4; }
 
     .encryption-overlay { pointer-events: none; }
@@ -903,26 +1060,207 @@ export class EncapViz extends LitElement {
     .layer-fact span, .layer-fact strong { display: block; }
     .layer-fact span { margin-bottom: 4px; color: #f0a281; font-size: 9px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
     .layer-fact strong { color: #dbe0dd; font-size: 11px; line-height: 1.5; }
+    .layer-fact strong + strong { margin-top: 4px; }
+
+    /* Light conceptual study — open space, fine rules, and color used as data. */
+    :host {
+      --ink: #15201c;
+      --muted: #68736e;
+      --line: rgba(21, 32, 28, .13);
+      --paper: rgba(252, 253, 250, .76);
+      --accent: #ef6d45;
+      --accent-soft: #fff0e9;
+    }
+
+    .application { --fam: #eadca9; --fam-ink: #5e4a0b; --fam-soft: #f7f0d8; --fam-shell: #fffdf6; --fam-stroke: #c7b46a; }
+    .security    { --fam: #dfd5ea; --fam-ink: #4f3769; --fam-soft: #f0eaf5; --fam-shell: #fdfbff; --fam-stroke: #a98dbd; }
+    .transport   { --fam: #cfe4d5; --fam-ink: #245338; --fam-soft: #e7f2ea; --fam-shell: #f9fcfa; --fam-stroke: #78a487; }
+    .network     { --fam: #cfdfeb; --fam-ink: #235173; --fam-soft: #e6eff5; --fam-shell: #f8fbfd; --fam-stroke: #789eb9; }
+    .link        { --fam: #dde1e4; --fam-ink: #3f4b53; --fam-soft: #eef0f2; --fam-shell: #fafbfb; --fam-stroke: #929da4; }
+    .tunnel      { --fam: #ead3d9; --fam-ink: #6f3442; --fam-soft: #f5e9ec; --fam-shell: #fdfafb; --fam-stroke: #be8190; }
+
+    main {
+      max-width: 1680px;
+      margin: 0 auto;
+      padding: 22px clamp(20px, 3.2vw, 56px) 52px;
+    }
+
+    .tool-header {
+      min-height: 68px;
+      padding: 0 0 17px;
+      border-bottom-color: var(--line);
+    }
+    .tool-title { align-items: center; gap: 13px; }
+    .tool-title > div { display: grid; gap: 2px; }
+    .tool-header h1 { font-size: 17px; font-weight: 720; letter-spacing: -.035em; }
+    .tool-kicker { color: #84908a; font-size: 8px; letter-spacing: .16em; }
+    .brand-mark { position: relative; display: block; width: 31px; height: 31px; }
+    .brand-mark i { position: absolute; display: block; border: 1px solid var(--ink); border-radius: 50%; }
+    .brand-mark i:nth-child(1) { inset: 2px 12px 12px 2px; }
+    .brand-mark i:nth-child(2) { inset: 8px 6px 6px 8px; border-color: var(--accent); }
+    .brand-mark i:nth-child(3) { inset: 15px 0 0 15px; }
+    .header-meta { display: flex; align-items: center; gap: 24px; color: #7e8984; font-size: 9px; letter-spacing: .06em; text-transform: uppercase; }
+    .header-meta > span { display: flex; align-items: center; gap: 6px; }
+    .header-meta i { width: 5px; height: 5px; border-radius: 50%; background: #4ca475; box-shadow: 0 0 0 4px rgba(76,164,117,.1); }
+    .header-meta kbd { min-width: 18px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; background: rgba(255,255,255,.58); font-family: inherit; font-size: 9px; text-align: center; }
+
+    .scenario-section { padding: 16px 0 19px; }
+    .scenario-tabs { counter-reset: scenario; display: flex; gap: 5px; width: fit-content; max-width: 100%; padding: 4px; overflow-x: auto; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,.5); }
+    .scenario-tab { counter-increment: scenario; flex: 0 0 auto; min-width: 172px; padding: 9px 14px; border: 0; border-radius: 999px; background: transparent; }
+    .scenario-tab:hover { transform: none; border-color: transparent; background: rgba(21,32,28,.04); }
+    .scenario-tab.selected { border-color: transparent; background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(21,32,28,.08), 0 0 0 1px rgba(21,32,28,.05); }
+    .scenario-tab small { display: flex; align-items: center; gap: 6px; margin-bottom: 1px; color: #929c97; font-size: 7px; letter-spacing: .12em; }
+    .scenario-tab small::before { content: "0" counter(scenario); color: var(--accent); }
+    .scenario-tab.selected small { color: #74807a; }
+    .scenario-tab strong { font-size: 11px; font-weight: 650; }
+    .constructor-tab { min-width: 152px; }
+    .constructor-tab span { color: var(--accent); font-size: 15px; }
+    .constructor-tab.selected span { color: var(--accent); }
+
+    .workspace {
+      min-height: calc(100dvh - 155px);
+      overflow: hidden;
+      border-color: rgba(21,32,28,.11);
+      border-radius: 3px;
+      background: var(--paper);
+      box-shadow: 0 1px 0 rgba(255,255,255,.9) inset, 0 18px 50px rgba(37,53,45,.045);
+      backdrop-filter: blur(10px);
+    }
+    .workspace-top {
+      position: relative;
+      align-items: flex-start;
+      padding: 34px 38px 26px;
+      border-bottom: 0;
+    }
+    .workspace-top::after { content: ""; position: absolute; right: 38px; bottom: 0; left: 38px; height: 1px; background: var(--line); }
+    .workspace-top > div:first-child { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 18px; max-width: 980px; }
+    .phase-tag { grid-row: 1 / 3; align-self: start; margin: 2px 0 0; padding: 6px 9px; border: 1px solid rgba(49,94,70,.18); border-radius: 3px; background: transparent; color: #3b7355; font-size: 8px; letter-spacing: .12em; }
+    .workspace-top h2 { font-family: inherit; font-size: clamp(26px, 3vw, 43px); font-weight: 430; letter-spacing: -.055em; line-height: 1; }
+    .workspace-top p { max-width: 720px; margin-top: 9px; color: #7a8580; font-size: 11px; line-height: 1.55; }
+    .step-count { position: relative; gap: 7px; padding-left: 21px; color: #a0a8a4; }
+    .step-count::before { content: "step"; position: absolute; top: -2px; left: 0; color: #9ca5a0; font-size: 7px; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; writing-mode: vertical-rl; transform: rotate(180deg); }
+    .step-count strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; font-weight: 450; letter-spacing: -.08em; }
+    .step-count span { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; }
+
+    .journey-scene { padding-top: 0; }
+    .rail { padding-top: 28px; padding-bottom: 78px; }
+    .rail-line { top: 46px; height: 1px; background: var(--line); }
+    .rail-node { color: #929c97; }
+    .rail-node::after { top: 19px; bottom: -48px; }
+    .rail-node.active::after { background: linear-gradient(var(--accent), rgba(239,109,69,0)); }
+    .rail-dot { width: 15px; height: 15px; margin: 11px 0 8px; border: 4px solid #fafbf8; background: #b9c1bd; box-shadow: 0 0 0 1px #a9b3ae; }
+    .rail-node.active .rail-dot { background: #fafbf8; box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px rgba(239,109,69,.09); }
+    .rail-node em { color: #a0a8a4; font-size: 7px; letter-spacing: .16em; }
+    .rail-node strong { color: #6d7872; font-size: 11px; font-weight: 650; }
+    .rail-node.active strong { color: var(--ink); }
+    .rail-node small { color: #a1aaa5; font-size: 8px; }
+    .actor-operation { margin-top: 5px; padding: 2px 6px; border: 1px solid rgba(21,32,28,.08); border-radius: 999px; background: transparent; color: #89938e; font-size: 7px; font-weight: 650; }
+    .rail-node.active .actor-operation { border-color: rgba(239,109,69,.28); background: var(--accent-soft); color: #9b4e35; }
+    .travel-lane { background: repeating-linear-gradient(90deg, rgba(21,32,28,.2) 0 2px, transparent 2px 8px); }
+    .travel-caption { padding: 3px 6px; border-radius: 2px; background: var(--ink); font-size: 6px; letter-spacing: .1em; }
+    .travel-unit { height: 13px; border-width: 1px; border-radius: 2px; box-shadow: 0 2px 8px rgba(35,47,41,.13), 0 0 0 1px rgba(21,32,28,.34); }
+    .travel-unit i { width: 11px; }
+
+    .canvas-wrap { position: relative; margin: 0 38px; border: 0; border-radius: 0; background: transparent; }
+    .canvas-wrap::before, .canvas-wrap::after { content: ""; position: absolute; width: 10px; height: 10px; pointer-events: none; }
+    .canvas-wrap::before { top: 0; left: 0; border-top: 1px solid rgba(21,32,28,.25); border-left: 1px solid rgba(21,32,28,.25); }
+    .canvas-wrap::after { right: 0; bottom: 0; border-right: 1px solid rgba(21,32,28,.25); border-bottom: 1px solid rgba(21,32,28,.25); }
+    .canvas-heading { padding: 13px 16px 7px; border: 0; }
+    .canvas-heading strong { margin-top: 3px; font-size: 11px; font-weight: 650; }
+    .mini-label { color: #919b96; font-size: 8px; letter-spacing: .15em; }
+    .wire-direction { color: #929b97; font-size: 8px; letter-spacing: .08em; }
+    .wire-direction span { font-size: 14px; }
+    .svg-scroll { padding: 0; }
+    .wire-guide { stroke: rgba(21,32,28,.18); stroke-width: 1; }
+
+    .layer-shell { fill: var(--fam-shell); fill-opacity: .72; stroke-width: 1.1; }
+    .header, .header-square-off { fill: var(--fam); }
+    .layer.is-active .layer-shell { stroke: var(--accent); stroke-width: 2; filter: drop-shadow(0 4px 8px rgba(39,54,46,.08)); }
+    .layer.is-protected { filter: saturate(.55) opacity(.78); }
+    .layer-name { fill: var(--fam-ink); font-size: 12px; font-weight: 760; }
+    .osi-name { fill: var(--fam-ink); fill-opacity: .62; font-size: 7.5px; }
+    .field-chip { fill: rgba(255,255,255,.58); stroke: rgba(21,32,28,.09); stroke-width: .7; }
+    .field-text { fill: var(--fam-ink); font-size: 8.8px; }
+    .field-old { fill: var(--fam-ink); fill-opacity: .56; }
+    .field-strike { stroke: #a34a30; }
+    .lock-icon rect, .lock-icon path { stroke: var(--fam-ink); }
+    .encrypted-wash { fill-opacity: .035; stroke-opacity: .48; stroke-width: 1; }
+    .encrypted-badge rect { fill: var(--fam-ink); }
+    .payload { fill: rgba(255,255,255,.4); stroke: #909b96; stroke-width: 1; }
+    .payload-title { fill: var(--ink); font-size: 13px; }
+    .payload-detail { fill: #7d8782; }
+    .payload-bytes { fill: #9aa29e; }
+    .canvas-foot { min-height: 31px; padding: 6px 16px; border-top: 0; color: #675570; font-size: 9px; }
+
+    .stack-readout { margin: 15px 38px 0; }
+    .stack-pill { padding: 4px 8px; border: 1px solid var(--fam-stroke, rgba(21,32,28,.18)); border-radius: 999px; background: var(--fam-shell, #fff); color: var(--fam-ink, var(--ink)); font-size: 8px; font-weight: 650; }
+    .chevron { color: #b4bbb7; }
+
+    .transport-controls { gap: 7px; padding: 22px 38px 18px; }
+    .icon-button { width: 34px; height: 34px; border: 1px solid var(--line) !important; border-radius: 50%; background: transparent; font-size: 14px; }
+    .icon-button:hover:not(:disabled) { background: #fff; }
+    .play-button { min-width: 124px; height: 34px; border-radius: 3px; background: var(--ink); font-size: 9px; letter-spacing: .03em; }
+    .play-button span { color: #ff9a78; }
+    .scrubber { gap: 4px; margin-left: 9px; }
+    input[type="range"] { height: 14px; accent-color: var(--accent); }
+    .tick { width: 3px; height: 3px; }
+    .tick.done { background: #e3a18a; }
+
+    .explanation { grid-template-columns: auto minmax(0, 1fr) minmax(190px, 300px); margin: 0 38px 34px; padding: 20px 0 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; color: var(--ink); }
+    .op-symbol { width: 38px; height: 38px; border-color: var(--line); border-radius: 50%; color: var(--accent); font-family: inherit; font-size: 18px; }
+    .op-symbol.tinted { border-color: var(--fam-stroke); background: var(--fam-shell); color: var(--fam-ink); }
+    .explanation .mini-label { color: #929c97; }
+    .explanation h3 { margin: 4px 0 4px; font-family: inherit; font-size: 17px; font-weight: 520; letter-spacing: -.025em; }
+    .explanation p { color: #6f7a74; font-size: 10px; }
+    .source-links { margin-top: 8px; }
+    .source-links a { padding: 3px 0; border: 0; border-bottom: 1px solid rgba(21,32,28,.23); border-radius: 0; color: #59655f; font-size: 8px; }
+    .source-links a:hover { border-color: var(--accent); color: var(--ink); }
+    .layer-fact { padding: 4px 0 4px 18px; border-left-color: var(--line); }
+    .layer-fact span { color: #a4543a; font-size: 7px; letter-spacing: .14em; }
+    .layer-fact strong { color: #66716b; font-size: 9px; font-weight: 600; }
+
+    .composer { margin-bottom: 18px; padding: 24px; border-color: var(--line); border-radius: 3px; background: rgba(252,253,250,.7); }
+    .composer-heading h2 { font-family: inherit; font-size: 24px; font-weight: 450; letter-spacing: -.04em; }
+    .protocol-choice, .composition-layer { border-color: var(--line); border-radius: 3px; box-shadow: none; }
+    .protocol-choice { background: rgba(255,255,255,.7); }
+    .composition { border-color: var(--line); border-radius: 3px; background: rgba(21,32,28,.025); }
+    .composition-actions button { border-color: var(--line); border-radius: 2px; background: rgba(255,255,255,.55); }
+    .composition-actions .encryption-toggle.enabled { border-color: #654a78; background: #654a78; }
 
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 
     button:focus-visible, input:focus-visible { outline: 3px solid rgba(220,111,69,.35); outline-offset: 3px; }
 
+    @keyframes rewrite-highlight {
+      0% { fill: rgba(255,193,165,.72); }
+      100% { fill: rgba(12,22,17,.26); }
+    }
+
     @media (max-width: 760px) {
-      main { width: min(100% - 18px, 1240px); padding-top: 14px; }
-      .scenario-tabs { grid-template-columns: 1fr; }
-      .scenario-tab { padding-block: 12px; }
+      main { padding: 14px 10px 24px; }
+      .tool-header { align-items: flex-start; }
+      .tool-title { display: flex; }
+      .tool-kicker { display: block; margin-top: 0; }
+      .header-meta span:last-child { display: none; }
+      .scenario-tabs { display: flex; width: 100%; border-radius: 3px; }
+      .scenario-tab { min-width: 155px; padding-block: 9px; }
       .workspace-top { padding: 22px 18px; }
+      .workspace-top::after { right: 18px; left: 18px; }
+      .workspace-top > div:first-child { display: block; }
+      .phase-tag { margin-bottom: 12px; }
       .step-count { display: none; }
-      .rail { margin: 0 12px; padding-inline: 2%; }
+      .rail { padding-inline: 8%; }
       .rail-node small { display: none; }
+      .canvas-wrap { margin-inline: 12px; }
       .canvas-foot { align-items: flex-start; }
       .stack-readout { margin-inline: 18px; }
+      .stack-items { justify-content: flex-start; }
       .transport-controls { flex-wrap: wrap; padding: 20px 18px; }
       .scrubber { order: -1; flex-basis: 100%; margin: 0 0 8px; }
       .play-button { flex: 1; }
+      .explanation { margin-inline: 18px; }
       .explanation { grid-template-columns: auto 1fr; }
-      .layer-fact { grid-column: 1 / -1; padding: 12px 0 0; border-top: 1px solid #425049; border-left: 0; }
+      .layer-fact { grid-column: 1 / -1; padding: 12px 0 0; border-top: 1px solid var(--line); border-left: 0; }
       .composer { padding: 15px; }
       .composer-heading { display: block; }
       .composer-heading p { margin-top: 6px; }
